@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+#
+# pcdoc — PC Doctor: a portable Linux laptop health & anti-freeze toolkit.
+#
+# Views system status (specs, RAM, disk, thermals, top hogs, OOM history),
+# scans & cleans reclaimable junk (caches, trash, apt/dnf, journal, snaps,
+# coredumps, docker), and applies the "anti-freeze" stack for low-RAM dev
+# machines: zram compressed swap, earlyoom tuning, swappiness, Gradle cap.
+#
+# Works across Debian/Ubuntu/Mint (apt), Fedora (dnf), Arch (pacman),
+# openSUSE (zypper). Read-only views need no root; actions prompt for sudo.
+#
+# Usage:
+#   pcdoc            # interactive menu
+#   pcdoc status     # full status report
+#   pcdoc scan       # list all reclaimable space (read-only)
+#   pcdoc watch      # live memory + swap monitor
+#   pcdoc tune       # apply the full anti-freeze stack (guided)
+#   pcdoc --help
+#
+set -uo pipefail
+
+# ---------- colors ----------
+if [[ -t 1 ]]; then
+  R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[34m'; C=$'\e[36m'; W=$'\e[37m'
+  BOLD=$'\e[1m'; DIM=$'\e[2m'; N=$'\e[0m'
+else
+  R=; G=; Y=; B=; C=; W=; BOLD=; DIM=; N=
+fi
+
+hr()    { printf '%s\n' "${DIM}────────────────────────────────────────────────────────────${N}"; }
+title() { printf '\n%s\n' "${BOLD}${C}$*${N}"; }
+ok()    { printf '%s\n' "${G}✓${N} $*"; }
+warn()  { printf '%s\n' "${Y}⚠${N} $*"; }
+bad()   { printf '%s\n' "${R}✗${N} $*"; }
+info()  { printf '%s\n' "${B}•${N} $*"; }
+
+confirm() {  # yes/no prompt -> 0 for yes
+  local prompt="${1:-Proceed?}" ans
+  read -r -p "${Y}${prompt}${N} [y/N] " ans
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+dirsize()  { [[ -e "$1" ]] && du -sh "$1" 2>/dev/null | cut -f1 || echo "0"; }
+dirbytes() { du -sbc "$@" 2>/dev/null | tail -1 | cut -f1; }
+human()    { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1}B"; }
+pause()    { read -r -p $'\n'"${DIM}Press Enter to continue...${N}"; }
+need_sudo() { sudo -n true 2>/dev/null || info "This needs admin rights; you may be prompted for your password."; }
+
+# ============================================================
+#  DISTRO / PACKAGE-MANAGER ABSTRACTION (portability layer)
+# ============================================================
+PKG=unknown
+detect_pkg() {
+  if   command -v apt-get >/dev/null 2>&1; then PKG=apt
+  elif command -v dnf     >/dev/null 2>&1; then PKG=dnf
+  elif command -v pacman  >/dev/null 2>&1; then PKG=pacman
+  elif command -v zypper  >/dev/null 2>&1; then PKG=zypper
+  fi
+}
+pkg_install() {  # pkg_install name...
+  case "$PKG" in
+    apt)    sudo apt-get install -y "$@" ;;
+    dnf)    sudo dnf install -y "$@" ;;
+    pacman) sudo pacman -S --noconfirm "$@" ;;
+    zypper) sudo zypper --non-interactive install "$@" ;;
+    *) bad "Unknown package manager — install manually: $*"; return 1 ;;
+  esac
+}
+pkg_clean() {
+  case "$PKG" in
+    apt)    sudo apt-get clean && sudo apt-get autoremove --purge -y ;;
+    dnf)    sudo dnf clean all && sudo dnf autoremove -y ;;
+    pacman) command -v paccache >/dev/null && sudo paccache -rk2; sudo pacman -Sc --noconfirm ;;
+    zypper) sudo zypper clean -a ;;
+    *) bad "Unknown package manager"; return 1 ;;
+  esac
+}
+# earlyoom env file path differs by distro (Debian: /etc/default, RH/SUSE: /etc/sysconfig)
+earlyoom_conf() {
+  [[ -f /etc/sysconfig/earlyoom ]] && { echo /etc/sysconfig/earlyoom; return; }
+  echo /etc/default/earlyoom
+}
+
+# Desktop/critical process names earlyoom must never kill (broad, cross-DE).
+EOOM_AVOID='^(Xorg|Xwayland|cinnamon|gnome-shell|kwin_x11|kwin_wayland|plasmashell|xfwm4|mutter|mate-panel|sway|systemd|systemd-logind|sshd|dbus-daemon|java|code)$'
+# Processes cheap to kill first (browser tabs reload instantly).
+EOOM_PREFER='^(chrome|chromium|brave|firefox|opera|vivaldi|msedge)$'
+
+# ============================================================
+#  STATUS VIEWS
+# ============================================================
+view_specs() {
+  title "HARDWARE & OS"
+  local model cpu os
+  model=$(cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null)
+  cpu=$(lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,"",$2);print $2; exit}')
+  os=$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")
+  printf "  %-14s %s\n" "Model:"  "${model:-unknown}"
+  printf "  %-14s %s\n" "CPU:"    "${cpu:-unknown} ($(nproc) threads)"
+  printf "  %-14s %s\n" "GPU:"    "$(lspci 2>/dev/null | grep -iE 'vga|3d' | sed 's/.*: //' | head -1)"
+  printf "  %-14s %s\n" "OS:"     "${os:-unknown}"
+  printf "  %-14s %s\n" "Kernel:" "$(uname -r)"
+  printf "  %-14s %s\n" "Uptime:" "$(uptime -p 2>/dev/null | sed 's/up //')"
+}
+
+view_memory() {
+  title "MEMORY"
+  free -h | sed 's/^/  /'
+  local avail_pct
+  avail_pct=$(free | awk '/Mem:/{printf "%.0f", $7/$2*100}')
+  if   (( avail_pct < 15 )); then bad  "Only ${avail_pct}% RAM available — danger zone (freezes likely)."
+  elif (( avail_pct < 30 )); then warn "${avail_pct}% RAM available — under pressure."
+  else ok "${avail_pct}% RAM available — healthy."
+  fi
+  if swapon --show 2>/dev/null | grep -q zram; then
+    ok "zram active:"; zramctl 2>/dev/null | sed 's/^/    /'
+  else
+    warn "zram NOT enabled — enabling it greatly reduces swap-thrash freezes (menu option 7)."
+  fi
+}
+
+view_disk() {
+  title "DISK / STORAGE"
+  df -hT -x tmpfs -x devtmpfs 2>/dev/null | grep -vE 'loop|squashfs' | sed 's/^/  /'
+  local use; use=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+  if   (( use >= 90 )); then bad  "Root filesystem ${use}% full — clean up soon (menu option 1)."
+  elif (( use >= 80 )); then warn "Root filesystem ${use}% full."
+  else ok "Root filesystem ${use}% full."
+  fi
+}
+
+view_thermal() {
+  title "THERMAL"
+  if command -v sensors >/dev/null; then
+    local pkg; pkg=$(sensors 2>/dev/null | awk -F'[+.]' '/Package id 0/{print $2}')
+    sensors 2>/dev/null | grep -E 'Package id 0|Core [0-9]' | sed 's/^/  /'
+    if [[ -n "$pkg" ]]; then
+      if   (( pkg >= 90 )); then bad  "CPU ${pkg}°C — running very hot (check fan/dust, heavy load)."
+      elif (( pkg >= 80 )); then warn "CPU ${pkg}°C — warm under load."
+      else ok "CPU ${pkg}°C — fine."; fi
+    fi
+  else
+    info "Install 'lm-sensors' (lm_sensors on some distros) for temperatures."
+  fi
+}
+
+view_processes() {
+  title "TOP MEMORY HOGS"
+  ps -eo comm,%mem,%cpu,rss --sort=-%mem 2>/dev/null | head -n 9 | \
+    awk 'NR==1{printf "  %-22s %6s %6s %8s\n",$1,$2,$3,"RSS-MB"} NR>1{printf "  %-22s %5s%% %5s%% %7d\n",$1,$2,$3,$4/1024}'
+}
+
+# earlyoom kill history — journalctl works on all systemd distros; fall back to syslog.
+eoom_kill_log() { journalctl -u earlyoom --no-pager 2>/dev/null | grep -iE 'sending sig'; }
+view_earlyoom() {
+  title "earlyoom (out-of-memory guard)"
+  if systemctl is-active --quiet earlyoom 2>/dev/null; then
+    ok "earlyoom is ACTIVE — it kills apps before a hard crash."
+  else
+    warn "earlyoom is NOT active. Install/enable it (menu option 8)."
+    return
+  fi
+  echo "  Config: ${DIM}$(grep -h EARLYOOM_ARGS "$(earlyoom_conf)" 2>/dev/null)${N}"
+  local hist; hist=$(eoom_kill_log)
+  [[ -z "$hist" ]] && hist=$(zgrep -hiE 'earlyoom.*sending sig' /var/log/syslog* 2>/dev/null)
+  echo "  Recent kills in logs: ${BOLD}$(printf '%s\n' "$hist" | grep -c . )${N}"
+  echo "  Most-killed apps:"
+  printf '%s\n' "$hist" | grep -oiE '"[a-z0-9_-]+"' | sort | uniq -c | sort -rn | head -5 \
+    | awk '{printf "    %4d  %s\n",$1,$2}'
+}
+
+status_report() {
+  hr; printf '%s\n' "${BOLD}  PC DOCTOR — system report  ${DIM}$(date '+%Y-%m-%d %H:%M')${N}"; hr
+  view_specs; view_memory; view_disk; view_thermal; view_processes; view_earlyoom
+  echo
+}
+
+# ============================================================
+#  RECLAIMABLE-SPACE SCANNER (read-only)
+# ============================================================
+scan_reclaimable() {
+  title "RECLAIMABLE SPACE — full scan (read-only)"
+  info "Scanning every cache/trash/junk location... (a moment)"
+  echo
+  printf "  %-22s %9s  %s\n" "CATEGORY" "SIZE" "SAFETY"; hr
+  local total=0 b
+  scan_row() { # count(+/-)  name  safety  paths...
+    local count="$1" name="$2" safety="$3"; shift 3
+    b=$(dirbytes "$@"); [[ "$count" == "+" ]] && total=$((total+b))
+    local pfx="  "; [[ "$count" == "-" ]] && pfx="    ${DIM}↳${N} "
+    printf "%s%-20s %9s  %s\n" "$pfx" "$name" "$(human "$b")" "$safety"
+  }
+  scan_row "+" "All of ~/.cache"  "${G}safe${N}"     "$HOME/.cache"
+  scan_row "-" "Chrome cache"     "${G}safe${N}"     "$HOME/.cache/google-chrome"
+  scan_row "-" "Brave cache"      "${G}safe${N}"     "$HOME/.cache/BraveSoftware"
+  scan_row "-" "Thumbnails"       "${G}safe${N}"     "$HOME/.cache/thumbnails"
+  scan_row "-" "pip cache"        "${G}safe${N}"     "$HOME/.cache/pip"
+  scan_row "+" "Trash"            "${G}safe${N}"     "$HOME/.local/share/Trash"
+  scan_row "+" "npm cache"        "${G}safe${N}"     "$HOME/.npm"
+  scan_row "+" "Gradle caches"    "${Y}rebuilds${N}" "$HOME/.gradle/caches"
+  scan_row "+" "pkg-mgr archive"  "${G}safe${N}"     /var/cache/apt/archives /var/cache/dnf /var/cache/pacman/pkg /var/cache/zypp
+  scan_row "+" "Coredumps"        "${G}safe${N}"     /var/lib/systemd/coredump
+  printf "  %-22s %9s  %s\n" "systemd journal" "$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMG]')" "${G}safe${N}"
+  if command -v docker >/dev/null; then
+    local dimg dvol
+    dimg=$(docker system df 2>/dev/null | awk '/^Images/{print $(NF-1)}')
+    dvol=$(docker system df 2>/dev/null | awk '/^Local Volumes/{print $(NF-1)}')
+    printf "  %-22s %9s  %s\n" "Docker images (unused)" "${dimg:-?}" "${G}safe${N}"
+    printf "  %-22s %9s  %s\n" "Docker volumes" "${dvol:-?}" "${R}DATA — review!${N}"
+  fi
+  if [[ "$PKG" == apt ]]; then
+    local oldk; oldk=$(($(dpkg -l 'linux-image-*' 2>/dev/null | grep -c '^ii') - 1))
+    (( oldk > 0 )) && printf "  %-22s %9s  %s\n" "Old kernels" "${oldk} extra" "${G}safe${N}"
+  fi
+  hr
+  printf "  %-22s %9s\n" "${BOLD}Quick-clean total${N}" "${BOLD}~$(human "$total")${N}"
+  echo
+  info "'safe' = regenerates automatically. ${Y}rebuilds${N} = re-downloaded on next build."
+  info "${R}DATA${N} = may contain real data (DB volumes etc.) — handled separately, never auto-deleted."
+}
+
+# ============================================================
+#  CLEANUP ACTIONS  (each previews size, confirms, then acts)
+# ============================================================
+clean_caches() {
+  title "RECLAIM DISK SPACE — pick what to clean"
+  info "Each item shows its size and asks before deleting."; echo
+  _ask_clean() { # label  path...
+    local label="$1"; shift
+    local sz; sz=$(du -shc "$@" 2>/dev/null | tail -1 | cut -f1)
+    [[ "$sz" == "0" || -z "$sz" ]] && return
+    if confirm "Delete ${label} (${sz})?"; then rm -rf "$@" 2>/dev/null && ok "${label} cleared"; fi
+  }
+  _ask_clean "Chrome cache"   "$HOME/.cache/google-chrome"
+  _ask_clean "Brave cache"    "$HOME/.cache/BraveSoftware"
+  _ask_clean "Thumbnails"     "$HOME/.cache/thumbnails"
+  _ask_clean "pip cache"      "$HOME/.cache/pip"
+  _ask_clean "npm cache"      "$HOME/.npm/_cacache"
+  _ask_clean "Gradle caches (rebuilds)" "$HOME/.gradle/caches"
+
+  local tsz; tsz=$(dirsize "$HOME/.local/share/Trash")
+  if [[ "$tsz" != "0" ]] && confirm "Empty Trash (${tsz})?"; then
+    gio trash --empty 2>/dev/null || rm -rf "$HOME/.local/share/Trash/"* ; ok "Trash emptied"
+  fi
+  if confirm "Clean package manager cache + remove orphans (${PKG})?"; then
+    need_sudo; pkg_clean && ok "package cache cleaned"
+  fi
+  if confirm "Vacuum systemd journal to 100M?"; then
+    need_sudo; sudo journalctl --vacuum-size=100M && ok "journal vacuumed"
+  fi
+  local csz; csz=$(dirsize /var/lib/systemd/coredump)
+  if [[ "$csz" != "0" ]] && confirm "Delete coredumps (${csz})?"; then
+    need_sudo; sudo rm -rf /var/lib/systemd/coredump/* && ok "coredumps cleared"
+  fi
+  if command -v snap >/dev/null && confirm "Remove old (disabled) snap revisions?"; then
+    need_sudo
+    LANG=C snap list --all 2>/dev/null | awk '/disabled/{print $1, $3}' | \
+      while read -r n r; do sudo snap remove "$n" --revision="$r" 2>/dev/null && echo "  removed $n rev $r"; done
+    ok "old snaps removed"
+  fi
+  echo; df -h / | sed 's/^/  /'
+}
+
+clean_docker() {
+  title "DOCKER CLEANUP"
+  if ! command -v docker >/dev/null; then info "Docker not installed."; return; fi
+  docker system df 2>/dev/null | sed 's/^/  /'; echo
+  warn "Images/build-cache pruning is safe. ${R}VOLUMES can hold real data (databases) — review first.${N}"
+  if confirm "Prune unused images + build cache + stopped containers (safe)?"; then
+    docker system prune -f && ok "images/containers/build-cache pruned"
+  fi
+  echo; info "Unused (dangling) volumes:"
+  docker volume ls -qf dangling=true 2>/dev/null | sed 's/^/    /' || true
+  bad "Volume pruning permanently deletes the data inside those volumes."
+  if confirm "${R}Prune DANGLING volumes? Only if none hold data you need${N}"; then
+    docker volume prune -f && ok "dangling volumes pruned"
+  fi
+}
+
+clean_disk_explore() {
+  title "WHAT'S USING SPACE IN HOME"
+  info "Scanning ~ (this can take a moment)..."
+  du -xh --max-depth=1 "$HOME" 2>/dev/null | sort -rh | head -n 12 | sed 's/^/  /'
+}
+
+# ============================================================
+#  OPTIMIZATION ACTIONS (the anti-freeze stack)
+# ============================================================
+opt_zram() {
+  title "ENABLE zram (compressed RAM swap)"
+  if swapon --show 2>/dev/null | grep -q zram; then ok "zram already active."; return; fi
+  info "zram = fast compressed swap inside RAM (~3x faster than disk), sized to 50% of RAM."
+  info "It absorbs the memory spikes that cause the multi-second freeze."
+  confirm "Set up zram now?" || return
+  need_sudo
+  if [[ "$PKG" == apt ]]; then
+    pkg_install zram-tools || { bad "install failed"; return; }
+    sudo sed -i 's/^#\?ALGO=.*/ALGO=zstd/; s/^#\?PERCENT=.*/PERCENT=50/' /etc/default/zramswap 2>/dev/null
+    grep -q '^ALGO='    /etc/default/zramswap 2>/dev/null || echo 'ALGO=zstd'    | sudo tee -a /etc/default/zramswap >/dev/null
+    grep -q '^PERCENT=' /etc/default/zramswap 2>/dev/null || echo 'PERCENT=50'   | sudo tee -a /etc/default/zramswap >/dev/null
+    sudo systemctl restart zramswap && sudo systemctl enable zramswap >/dev/null 2>&1
+  else
+    pkg_install systemd-zram-generator 2>/dev/null || pkg_install zram-generator 2>/dev/null || { bad "install the zram-generator package manually"; return; }
+    printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' | sudo tee /etc/systemd/zram-generator.conf >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl start /dev/zram0 2>/dev/null || sudo systemctl start systemd-zram-setup@zram0.service 2>/dev/null
+  fi
+  if swapon --show 2>/dev/null | grep -q zram; then ok "zram active:"; zramctl | sed 's/^/    /'
+  else warn "zram configured — a reboot may be needed to activate."; fi
+}
+
+opt_swappiness() {
+  title "TUNE swappiness"
+  local cur; cur=$(cat /proc/sys/vm/swappiness)
+  local tgt=10; swapon --show 2>/dev/null | grep -q zram && tgt=100
+  info "Current: $cur. With zram a high value ($tgt) moves cold pages into fast"
+  info "compressed RAM early; without zram a low value delays slow disk swapping."
+  confirm "Set swappiness to $tgt (persistent)?" || return
+  need_sudo
+  echo "vm.swappiness=$tgt" | sudo tee /etc/sysctl.d/99-pcdoc.conf >/dev/null
+  sudo sysctl -w vm.swappiness=$tgt >/dev/null && ok "swappiness set to $tgt (persisted in /etc/sysctl.d/99-pcdoc.conf)"
+}
+
+opt_earlyoom() {
+  title "TUNE earlyoom (act earlier = no freeze)"
+  local conf; conf=$(earlyoom_conf)
+  if ! command -v earlyoom >/dev/null && ! systemctl list-unit-files earlyoom.service >/dev/null 2>&1; then
+    if confirm "earlyoom is not installed — install it?"; then need_sudo; pkg_install earlyoom || return; fi
+  fi
+  info "Current: $(grep -h EARLYOOM_ARGS "$conf" 2>/dev/null || echo '(default)')"
+  info "Proposed: act at 15% free RAM, kill a browser tab first, protect desktop/build/editor."
+  local new="EARLYOOM_ARGS=\"-m 15,10 -s 90,95 -r 60 --avoid ${EOOM_AVOID} --prefer ${EOOM_PREFER}\""
+  confirm "Apply this earlyoom config to $conf?" || return
+  need_sudo
+  sudo touch "$conf"
+  sudo cp "$conf" "$conf.bak" 2>/dev/null
+  sudo sed -i '/^EARLYOOM_ARGS=/d' "$conf"
+  echo "$new" | sudo tee -a "$conf" >/dev/null
+  sudo systemctl enable earlyoom >/dev/null 2>&1
+  sudo systemctl restart earlyoom && ok "earlyoom retuned & restarted (backup: $conf.bak)"
+}
+
+opt_gradle() {
+  title "CAP GRADLE MEMORY (Java/Android/Flutter builds)"
+  local f="$HOME/.gradle/gradle.properties"
+  info "Caps the GLOBAL Gradle JVM so a build can't eat all your RAM."
+  warn "Per-project gradle.properties (in a repo) OVERRIDES this — check those too."
+  echo "  Will set in $f :"
+  echo "    org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m"
+  echo "    org.gradle.caching=true"
+  confirm "Apply global Gradle memory cap?" || return
+  mkdir -p "$HOME/.gradle"; touch "$f"
+  sed -i '/org.gradle.jvmargs/d' "$f"
+  grep -q 'org.gradle.caching' "$f" || echo 'org.gradle.caching=true' >> "$f"
+  echo 'org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m' >> "$f"
+  ok "Gradle capped in $f"
+}
+
+# One-shot: the full anti-freeze stack, in the right order.
+tune_all() {
+  title "APPLY FULL ANTI-FREEZE STACK"
+  info "Runs, in order: zram → swappiness → earlyoom → Gradle cap."
+  info "Each step still asks before changing anything."
+  echo
+  opt_zram; opt_swappiness; opt_earlyoom; opt_gradle
+  echo; ok "Anti-freeze stack complete. Run 'pcdoc status' to review."
+}
+
+# ============================================================
+#  LIVE MONITOR
+# ============================================================
+watch_mem() {
+  info "Live memory + swap monitor. Ctrl-C to stop."
+  trap 'echo; return' INT
+  while true; do
+    local line
+    line=$(free -m | awk '/Mem:/{m=$0} /Swap:/{s=$0} END{
+      split(m,a," "); split(s,b," ");
+      printf "RAM %5d/%5dMB used (%3d%% avail)  |  SWAP %5d/%5dMB used",
+        a[3],a[2], a[7]/a[2]*100, b[3],b[2] }')
+    printf '\r%s  ' "$(date +%H:%M:%S) $line"
+    sleep 2
+  done
+}
+
+# ============================================================
+#  MENU
+# ============================================================
+menu() {
+  while true; do
+    clear; hr
+    printf '%s\n' "${BOLD}  🩺  PC DOCTOR${N}    ${DIM}$(hostname) · ${PKG} · $(uptime -p | sed 's/up //')${N}"
+    hr
+    local ram disk
+    ram=$(free | awk '/Mem:/{printf "%d", $7/$2*100}')
+    disk=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+    printf "  RAM avail: %s%s%%%s   Disk used: %s%s%%%s   zram: %s   earlyoom: %s\n" \
+      "$([[ $ram -lt 20 ]] && echo "$R" || echo "$G")" "$ram" "$N" \
+      "$([[ $disk -ge 90 ]] && echo "$R" || echo "$G")" "$disk" "$N" \
+      "$(swapon --show 2>/dev/null | grep -q zram && echo "${G}on${N}" || echo "${R}off${N}")" \
+      "$(systemctl is-active --quiet earlyoom 2>/dev/null && echo "${G}on${N}" || echo "${R}off${N}")"
+    hr
+    echo "  ${BOLD}VIEW${N}"
+    echo "   ${C}s${N})  Full status report"
+    echo "   ${C}w${N})  Live memory monitor"
+    echo "   ${C}d${N})  Explore disk usage in home"
+    echo
+    echo "  ${BOLD}CLEAN${N}"
+    echo "   ${C}r${N})  Scan ALL reclaimable space (read-only)"
+    echo "   ${C}1${N})  Reclaim disk space (caches/trash/pkg/journal/snaps/coredumps)"
+    echo "   ${C}2${N})  Docker cleanup (images / volumes)"
+    echo
+    echo "  ${BOLD}OPTIMIZE${N} ${DIM}(stop the freezes)${N}"
+    echo "   ${C}A${N})  Apply FULL anti-freeze stack (zram+swappiness+earlyoom+gradle)"
+    echo "   ${C}7${N})  Enable zram (compressed RAM swap)"
+    echo "   ${C}8${N})  Tune earlyoom (act earlier)"
+    echo "   ${C}9${N})  Cap Gradle build memory"
+    echo "   ${C}0${N})  Tune swappiness"
+    echo
+    echo "   ${C}q${N})  Quit"
+    hr
+    read -r -p "  Choose: " ch
+    case "$ch" in
+      s) clear; status_report; pause ;;
+      w) clear; watch_mem ;;
+      d) clear; clean_disk_explore; pause ;;
+      r) clear; scan_reclaimable; pause ;;
+      1) clear; clean_caches; pause ;;
+      2) clear; clean_docker; pause ;;
+      A|a) clear; tune_all; pause ;;
+      7) clear; opt_zram; pause ;;
+      8) clear; opt_earlyoom; pause ;;
+      9) clear; opt_gradle; pause ;;
+      0) clear; opt_swappiness; pause ;;
+      q|Q) clear; exit 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+# ---------- entrypoint ----------
+detect_pkg
+case "${1:-}" in
+  status) status_report ;;
+  scan)   scan_reclaimable ;;
+  watch)  watch_mem ;;
+  tune)   tune_all ;;
+  -h|--help) grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//' | sed -n '1,22p' ;;
+  "")     menu ;;
+  *) echo "Unknown command: $1 (try: status | scan | watch | tune | --help)"; exit 1 ;;
+esac
